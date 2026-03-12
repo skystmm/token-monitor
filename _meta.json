@@ -1,0 +1,8 @@
+{
+  "name": "token-monitor",
+  "version": "1.0.0",
+  "description": "OpenClaw Token 监控系统",
+  "author": "OpenClaw",
+  "tags": ["monitor", "token", "analytics"],
+  "entry": "app.py"
+}
