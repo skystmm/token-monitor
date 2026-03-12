@@ -16,6 +16,7 @@
 ## 访问地址
 
 **页面**: https://stxl117.top/token-monitor/?token=token2026
+<img width="3840" height="1732" alt="image" src="https://github.com/user-attachments/assets/ef133e14-a7ea-43fb-8d4d-eabfb2818eca" />
 
 ## 使用方法
 
