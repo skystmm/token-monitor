@@ -18,6 +18,7 @@ app.secret_key = os.environ.get('SECRET_KEY', secrets.token_hex(32))
 # 配置
 DB_PATH = Path(__file__).parent / 'token_monitor.db'
 AGENTS_DIR = Path.home() / '.openclaw' / 'agents'
+MEMORY_DIR = Path.home() / '.openclaw' / 'memory'
 API_PREFIX = '/api/token-monitor'
 TOKEN = os.environ.get('TOKEN_MONITOR_TOKEN', 'token2026')
 
@@ -48,9 +49,27 @@ def init_db():
             transcript_file TEXT
         )
     ''')
+    
+    # Embedding 使用表
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS embedding_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp DATETIME,
+            provider TEXT,
+            model TEXT,
+            provider_key TEXT,
+            text_hash TEXT,
+            dims INTEGER,
+            estimated_tokens INTEGER,
+            source TEXT
+        )
+    ''')
+    
     conn.execute('CREATE INDEX IF NOT EXISTS idx_timestamp ON token_usage(timestamp)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_model ON token_usage(model)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_session ON token_usage(session_id)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_emb_timestamp ON embedding_usage(timestamp)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_emb_model ON embedding_usage(model)')
     conn.commit()
     conn.close()
 
@@ -170,6 +189,94 @@ def parse_transcript_files():
     
     return records
 
+def parse_embedding_cache():
+    """解析 embedding 缓存数据库"""
+    records = []
+    
+    # 检查 ~/.openclaw/memory/ 目录下的数据库
+    if MEMORY_DIR.exists():
+        for db_file in MEMORY_DIR.glob('*.sqlite'):
+            try:
+                conn = sqlite3.connect(db_file)
+                conn.row_factory = sqlite3.Row
+                
+                # 检查是否有 embedding_cache 表
+                cursor = conn.cursor()
+                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='embedding_cache'")
+                if not cursor.fetchone():
+                    conn.close()
+                    continue
+                
+                # 读取 embedding_cache 表
+                # 注意：dims 列可能为 NULL，需要从 embedding 计算
+                rows = conn.execute('''
+                    SELECT provider, model, provider_key, hash, dims, embedding
+                    FROM embedding_cache
+                ''').fetchall()
+                
+                for row in rows:
+                    # 计算 embedding 维度
+                    dims = row['dims']
+                    if not dims and row['embedding']:
+                        try:
+                            # embedding 是 JSON 数组字符串
+                            import json
+                            emb = json.loads(row['embedding']) if isinstance(row['embedding'], str) else row['embedding']
+                            dims = len(emb)
+                        except:
+                            dims = 768  # 默认维度
+                    
+                    # 估算 token 数量（基于 embedding 维度）
+                    # 通常 embedding 维度 ≈ token 数量 * 某个因子
+                    estimated_tokens = int(dims / 1.5) if dims else 0
+                    
+                    records.append({
+                        'timestamp': datetime.now(),  # 没有时间戳，使用当前时间
+                        'provider': row['provider'],
+                        'model': row['model'],
+                        'provider_key': row['provider_key'],
+                        'text_hash': row['hash'],
+                        'dims': dims,
+                        'estimated_tokens': estimated_tokens,
+                        'source': str(db_file)
+                    })
+                
+                conn.close()
+            except Exception as e:
+                print(f"Error reading {db_file}: {e}")
+    
+    return records
+
+def sync_embedding_cache():
+    """同步 embedding 缓存数据到数据库"""
+    records = parse_embedding_cache()
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    new_count = 0
+    for r in records:
+        # 检查是否已存在
+        cursor.execute('''
+            SELECT 1 FROM embedding_usage 
+            WHERE text_hash = ? AND model = ? AND provider = ?
+        ''', (r['text_hash'], r['model'], r['provider']))
+        
+        if not cursor.fetchone():
+            cursor.execute('''
+                INSERT INTO embedding_usage 
+                (timestamp, provider, model, provider_key, text_hash, dims, estimated_tokens, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                r['timestamp'].isoformat(), r['provider'], r['model'],
+                r['provider_key'], r['text_hash'], r['dims'],
+                r['estimated_tokens'], r['source']
+            ))
+            new_count += 1
+    
+    conn.commit()
+    conn.close()
+    return new_count
+
 def sync_transcripts():
     """同步 transcript 数据到数据库"""
     records = parse_transcript_files()
@@ -252,9 +359,14 @@ def logout():
 
 @app.route(f'{API_PREFIX}/sync', methods=['POST'])
 def api_sync():
-    """同步 transcript 数据"""
-    new_count = sync_transcripts()
-    return jsonify({'status': 'ok', 'new_records': new_count})
+    """同步 transcript 和 embedding 数据"""
+    new_transcripts = sync_transcripts()
+    new_embeddings = sync_embedding_cache()
+    return jsonify({
+        'status': 'ok',
+        'new_transcripts': new_transcripts,
+        'new_embeddings': new_embeddings
+    })
 
 @app.route(f'{API_PREFIX}/stats')
 def api_stats():
@@ -402,6 +514,53 @@ def api_sessions():
         ORDER BY last_request DESC
         LIMIT 100
     ''').fetchall()
+    
+    return jsonify([dict(r) for r in rows])
+
+@app.route(f'{API_PREFIX}/embedding-stats')
+def api_embedding_stats():
+    """Embedding 使用统计"""
+    db = get_db()
+    
+    # 总计
+    total = db.execute('SELECT COUNT(*) FROM embedding_usage').fetchone()[0]
+    total_tokens = db.execute('SELECT COALESCE(SUM(estimated_tokens), 0) FROM embedding_usage').fetchone()[0]
+    total_dims = db.execute('SELECT COALESCE(SUM(dims), 0) FROM embedding_usage').fetchone()[0]
+    
+    return jsonify({
+        'total_embeddings': total,
+        'total_estimated_tokens': total_tokens,
+        'total_dims': total_dims
+    })
+
+@app.route(f'{API_PREFIX}/embedding-by-model')
+def api_embedding_by_model():
+    """按模型分组的 Embedding 统计"""
+    db = get_db()
+    rows = db.execute('''
+        SELECT model, provider,
+               COUNT(*) as count,
+               SUM(dims) as total_dims,
+               SUM(estimated_tokens) as estimated_tokens
+        FROM embedding_usage
+        GROUP BY model, provider
+        ORDER BY count DESC
+    ''').fetchall()
+    
+    return jsonify([dict(r) for r in rows])
+
+@app.route(f'{API_PREFIX}/embedding-recent')
+def api_embedding_recent():
+    """最近的 Embedding 调用"""
+    db = get_db()
+    limit = request.args.get('limit', 50, type=int)
+    
+    rows = db.execute('''
+        SELECT timestamp, provider, model, dims, estimated_tokens, source
+        FROM embedding_usage
+        ORDER BY timestamp DESC
+        LIMIT ?
+    ''', (limit,)).fetchall()
     
     return jsonify([dict(r) for r in rows])
 
