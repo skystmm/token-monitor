@@ -618,23 +618,27 @@ class MachineMonitor:
         }
         
         try:
-            # CPU 使用率（从 /proc/stat 计算）
+            # CPU 使用率 - 使用 top -bn2 获取第二次采样的实时值
             result = subprocess.run(
-                ["cat", "/proc/stat"],
-                capture_output=True, text=True, timeout=5
+                ["top", "-bn2", "-d", "1"],
+                capture_output=True, text=True, timeout=10
             )
             if result.returncode == 0:
-                lines = result.stdout.strip().split("\n")
-                if lines:
-                    parts = lines[0].split()
-                    if len(parts) >= 5:
-                        user = int(parts[1])
-                        nice = int(parts[2])
-                        system = int(parts[3])
-                        idle = int(parts[4])
-                        total = user + nice + system + idle
-                        if total > 0:
-                            cpu_info["percent"] = round((total - idle) / total * 100, 1)
+                lines = result.stdout.split("\n")
+                # 找第二个 %Cpu 行
+                cpu_lines = [l for l in lines if "%Cpu" in l]
+                if len(cpu_lines) >= 2:
+                    line = cpu_lines[1]  # 第二次采样
+                    match = re.search(r'(\d+\.?\d*)\s*id', line)
+                    if match:
+                        idle = float(match.group(1))
+                        cpu_info["percent"] = round(100 - idle, 1)
+                elif len(cpu_lines) == 1:
+                    # 如果只有一个，也尝试解析
+                    match = re.search(r'(\d+\.?\d*)\s*id', cpu_lines[0])
+                    if match:
+                        idle = float(match.group(1))
+                        cpu_info["percent"] = round(100 - idle, 1)
             
             cpu_info["count"] = os.cpu_count() or 1
             cpu_info["load_average"] = [round(l, 2) for l in os.getloadavg()]
