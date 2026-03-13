@@ -2,11 +2,15 @@
 """
 OpenClaw Token Monitor - Token 使用监控系统
 API 路由遵循规约: /api/[项目名]/xxx
+支持机器监控数据获取
 """
 
 import os
 import json
 import sqlite3
+import platform
+import subprocess
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, render_template, jsonify, request, g, session, redirect, url_for
@@ -338,7 +342,7 @@ def require_auth():
 
 @app.route('/')
 def index():
-    return render_template('index.html')
+    return render_template('index.html', token=request.args.get('token', ''))
 
 @app.route('/login', methods=['GET', 'POST'])
 def login_page():
@@ -563,6 +567,556 @@ def api_embedding_recent():
     ''', (limit,)).fetchall()
     
     return jsonify([dict(r) for r in rows])
+
+# ========== 机器监控 ==========
+
+class MachineMonitor:
+    """机器监控数据收集器"""
+    
+    def __init__(self):
+        self.thresholds = {
+            "cpu_percent": 80,
+            "cpu_critical": 95,
+            "memory_percent": 85,
+            "memory_critical": 95,
+            "disk_percent": 85,
+            "disk_critical": 95,
+            "load_average": 4,
+            "load_critical": 8,
+        }
+        self.partitions = ["/", "/home"]
+    
+    def get_system_info(self) -> dict:
+        """获取系统基本信息"""
+        info = {
+            "hostname": platform.node(),
+            "os": platform.system(),
+            "kernel": platform.release(),
+            "arch": platform.machine(),
+            "python_version": platform.python_version(),
+        }
+        
+        try:
+            if os.path.exists("/etc/os-release"):
+                with open("/etc/os-release", "r") as f:
+                    for line in f:
+                        if line.startswith("PRETTY_NAME="):
+                            info["distro"] = line.split("=", 1)[1].strip('"')
+                            break
+        except:
+            pass
+        
+        return info
+    
+    def get_cpu_info(self) -> dict:
+        """获取 CPU 信息"""
+        cpu_info = {
+            "percent": 0,
+            "count": 0,
+            "load_average": [0, 0, 0],
+            "temperature": None,
+        }
+        
+        try:
+            # CPU 使用率（从 /proc/stat 计算）
+            result = subprocess.run(
+                ["cat", "/proc/stat"],
+                capture_output=True, text=True, timeout=5
+            )
+            if result.returncode == 0:
+                lines = result.stdout.strip().split("\n")
+                if lines:
+                    parts = lines[0].split()
+                    if len(parts) >= 5:
+                        user = int(parts[1])
+                        nice = int(parts[2])
+                        system = int(parts[3])
+                        idle = int(parts[4])
+                        total = user + nice + system + idle
+                        if total > 0:
+                            cpu_info["percent"] = round((total - idle) / total * 100, 1)
+            
+            cpu_info["count"] = os.cpu_count() or 1
+            cpu_info["load_average"] = [round(l, 2) for l in os.getloadavg()]
+            
+            # CPU 温度
+            temp_file = "/sys/class/thermal/thermal_zone0/temp"
+            if os.path.exists(temp_file):
+                try:
+                    with open(temp_file, "r") as f:
+                        temp = int(f.read().strip()) / 1000
+                        cpu_info["temperature"] = round(temp, 1)
+                except:
+                    pass
+        except Exception as e:
+            print(f"⚠️ CPU 信息获取失败: {e}")
+        
+        return cpu_info
+    
+    def get_memory_info(self) -> dict:
+        """获取内存信息"""
+        memory_info = {
+            "total": 0,
+            "used": 0,
+            "free": 0,
+            "percent": 0,
+            "swap_total": 0,
+            "swap_used": 0,
+            "swap_percent": 0,
+        }
+        
+        try:
+            result = subprocess.run(
+                ["cat", "/proc/meminfo"],
+                capture_output=True, text=True, timeout=5
+            )
+            
+            if result.returncode == 0:
+                mem_data = {}
+                for line in result.stdout.strip().split("\n"):
+                    if ":" in line:
+                        key, value = line.split(":", 1)
+                        value = value.strip().split()[0]
+                        mem_data[key] = int(value) * 1024  # KB to Bytes
+                
+                total = mem_data.get("MemTotal", 0)
+                free = mem_data.get("MemFree", 0)
+                buffers = mem_data.get("Buffers", 0)
+                cached = mem_data.get("Cached", 0)
+                available = mem_data.get("MemAvailable", free + buffers + cached)
+                
+                memory_info["total"] = total
+                memory_info["used"] = total - available
+                memory_info["free"] = available
+                memory_info["percent"] = round((total - available) / total * 100, 1) if total > 0 else 0
+                
+                swap_total = mem_data.get("SwapTotal", 0)
+                swap_free = mem_data.get("SwapFree", 0)
+                memory_info["swap_total"] = swap_total
+                memory_info["swap_used"] = swap_total - swap_free
+                memory_info["swap_percent"] = round((swap_total - swap_free) / swap_total * 100, 1) if swap_total > 0 else 0
+        except Exception as e:
+            print(f"⚠️ 内存信息获取失败: {e}")
+        
+        return memory_info
+    
+    def get_disk_info(self) -> list:
+        """获取磁盘信息"""
+        disk_info = []
+        
+        try:
+            result = subprocess.run(
+                ["df", "-B1"],
+                capture_output=True, text=True, timeout=10
+            )
+            
+            if result.returncode == 0:
+                lines = result.stdout.strip().split("\n")[1:]
+                
+                for line in lines:
+                    parts = line.split()
+                    if len(parts) >= 6:
+                        filesystem = parts[0]
+                        total = int(parts[1])
+                        used = int(parts[2])
+                        available = int(parts[3])
+                        percent_str = parts[4].rstrip("%")
+                        mount = parts[5]
+                        
+                        if mount in self.partitions:
+                            disk_info.append({
+                                "filesystem": filesystem,
+                                "mount": mount,
+                                "total": total,
+                                "used": used,
+                                "available": available,
+                                "percent": int(percent_str) if percent_str.isdigit() else 0,
+                            })
+        except Exception as e:
+            print(f"⚠️ 磁盘信息获取失败: {e}")
+        
+        return disk_info
+    
+    def get_network_info(self) -> dict:
+        """获取网络信息"""
+        network_info = {
+            "interfaces": [],
+            "connections": 0,
+        }
+        
+        try:
+            result = subprocess.run(
+                ["cat", "/proc/net/dev"],
+                capture_output=True, text=True, timeout=5
+            )
+            
+            if result.returncode == 0:
+                lines = result.stdout.strip().split("\n")[2:]
+                
+                for line in lines:
+                    parts = line.split()
+                    if len(parts) >= 17:
+                        iface = parts[0].rstrip(":")
+                        rx_bytes = int(parts[1])
+                        tx_bytes = int(parts[9])
+                        
+                        if not iface.startswith(("lo", "docker", "veth", "br-")):
+                            network_info["interfaces"].append({
+                                "name": iface,
+                                "rx_bytes": rx_bytes,
+                                "tx_bytes": tx_bytes,
+                            })
+            
+            result = subprocess.run(
+                ["ss", "-s"],
+                capture_output=True, text=True, timeout=5
+            )
+            
+            if result.returncode == 0:
+                match = re.search(r"estab (\d+)", result.stdout)
+                if match:
+                    network_info["connections"] = int(match.group(1))
+        except Exception as e:
+            print(f"⚠️ 网络信息获取失败: {e}")
+        
+        return network_info
+    
+    def get_process_info(self, limit: int = 20) -> list:
+        """获取进程信息"""
+        process_info = []
+        
+        try:
+            result = subprocess.run(
+                ["ps", "aux", "--sort=-pcpu"],
+                capture_output=True, text=True, timeout=10
+            )
+            
+            if result.returncode == 0:
+                lines = result.stdout.strip().split("\n")[1:]
+                
+                for line in lines[:limit]:
+                    parts = line.split(None, 10)
+                    if len(parts) >= 11:
+                        process_info.append({
+                            "user": parts[0],
+                            "pid": int(parts[1]),
+                            "cpu": float(parts[2]),
+                            "mem": float(parts[3]),
+                            "command": parts[10][:50],
+                        })
+        except Exception as e:
+            print(f"⚠️ 进程信息获取失败: {e}")
+        
+        return process_info
+    
+    def get_uptime(self) -> dict:
+        """获取运行时间"""
+        uptime_info = {
+            "seconds": 0,
+            "human": "",
+            "boot_time": "",
+        }
+        
+        try:
+            with open("/proc/uptime", "r") as f:
+                uptime_seconds = float(f.read().split()[0])
+            
+            uptime_info["seconds"] = int(uptime_seconds)
+            
+            days = int(uptime_seconds // 86400)
+            hours = int((uptime_seconds % 86400) // 3600)
+            minutes = int((uptime_seconds % 3600) // 60)
+            
+            if days > 0:
+                uptime_info["human"] = f"{days}天 {hours}小时"
+            elif hours > 0:
+                uptime_info["human"] = f"{hours}小时 {minutes}分钟"
+            else:
+                uptime_info["human"] = f"{minutes}分钟"
+            
+            result = subprocess.run(
+                ["who", "-b"],
+                capture_output=True, text=True, timeout=5
+            )
+            if result.returncode == 0:
+                uptime_info["boot_time"] = result.stdout.strip().split(None, 2)[-1] if result.stdout.strip() else ""
+        except Exception as e:
+            print(f"⚠️ 运行时间获取失败: {e}")
+        
+        return uptime_info
+    
+    def collect_all(self) -> dict:
+        """收集所有监控指标"""
+        return {
+            "timestamp": datetime.now().isoformat(),
+            "system": self.get_system_info(),
+            "cpu": self.get_cpu_info(),
+            "memory": self.get_memory_info(),
+            "disk": self.get_disk_info(),
+            "network": self.get_network_info(),
+            "processes": self.get_process_info(),
+            "uptime": self.get_uptime(),
+        }
+    
+    def check_alerts(self, metrics: dict) -> list:
+        """检查告警"""
+        alerts = []
+        
+        # CPU 检查
+        if "cpu" in metrics:
+            cpu_percent = metrics["cpu"].get("percent", 0)
+            load_avg = metrics["cpu"].get("load_average", [0])[0]
+            
+            if cpu_percent >= self.thresholds["cpu_critical"]:
+                alerts.append({
+                    "level": "critical",
+                    "type": "cpu",
+                    "message": f"CPU 使用率严重过高: {cpu_percent}%",
+                    "value": cpu_percent,
+                    "threshold": self.thresholds["cpu_critical"],
+                })
+            elif cpu_percent >= self.thresholds["cpu_percent"]:
+                alerts.append({
+                    "level": "warning",
+                    "type": "cpu",
+                    "message": f"CPU 使用率过高: {cpu_percent}%",
+                    "value": cpu_percent,
+                    "threshold": self.thresholds["cpu_percent"],
+                })
+            
+            if load_avg >= self.thresholds["load_critical"]:
+                alerts.append({
+                    "level": "critical",
+                    "type": "load",
+                    "message": f"系统负载严重过高: {load_avg}",
+                    "value": load_avg,
+                    "threshold": self.thresholds["load_critical"],
+                })
+            elif load_avg >= self.thresholds["load_average"]:
+                alerts.append({
+                    "level": "warning",
+                    "type": "load",
+                    "message": f"系统负载过高: {load_avg}",
+                    "value": load_avg,
+                    "threshold": self.thresholds["load_average"],
+                })
+        
+        # 内存检查
+        if "memory" in metrics:
+            mem_percent = metrics["memory"].get("percent", 0)
+            
+            if mem_percent >= self.thresholds["memory_critical"]:
+                alerts.append({
+                    "level": "critical",
+                    "type": "memory",
+                    "message": f"内存使用率严重过高: {mem_percent}%",
+                    "value": mem_percent,
+                    "threshold": self.thresholds["memory_critical"],
+                })
+            elif mem_percent >= self.thresholds["memory_percent"]:
+                alerts.append({
+                    "level": "warning",
+                    "type": "memory",
+                    "message": f"内存使用率过高: {mem_percent}%",
+                    "value": mem_percent,
+                    "threshold": self.thresholds["memory_percent"],
+                })
+        
+        # 磁盘检查
+        if "disk" in metrics:
+            for disk in metrics["disk"]:
+                disk_percent = disk.get("percent", 0)
+                mount = disk.get("mount", "/")
+                
+                if disk_percent >= self.thresholds["disk_critical"]:
+                    alerts.append({
+                        "level": "critical",
+                        "type": "disk",
+                        "message": f"磁盘 {mount} 使用率严重过高: {disk_percent}%",
+                        "value": disk_percent,
+                        "threshold": self.thresholds["disk_critical"],
+                        "mount": mount,
+                    })
+                elif disk_percent >= self.thresholds["disk_percent"]:
+                    alerts.append({
+                        "level": "warning",
+                        "type": "disk",
+                        "message": f"磁盘 {mount} 使用率过高: {disk_percent}%",
+                        "value": disk_percent,
+                        "threshold": self.thresholds["disk_percent"],
+                        "mount": mount,
+                    })
+        
+        return alerts
+
+
+def format_bytes(bytes_value: int) -> str:
+    """格式化字节数"""
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if abs(bytes_value) < 1024:
+            return f"{bytes_value:.1f}{unit}"
+        bytes_value /= 1024
+    return f"{bytes_value:.1f}PB"
+
+
+# 全局监控实例
+_machine_monitor = None
+
+def get_machine_monitor():
+    global _machine_monitor
+    if _machine_monitor is None:
+        _machine_monitor = MachineMonitor()
+    return _machine_monitor
+
+
+@app.route(f'{API_PREFIX}/machine')
+def api_machine():
+    """获取机器监控数据"""
+    monitor = get_machine_monitor()
+    metrics = monitor.collect_all()
+    alerts = monitor.check_alerts(metrics)
+    
+    # 添加格式化字段
+    if "memory" in metrics:
+        mem = metrics["memory"]
+        mem["total_gb"] = round(mem["total"] / (1024**3), 2)
+        mem["used_gb"] = round(mem["used"] / (1024**3), 2)
+        mem["free_gb"] = round(mem["free"] / (1024**3), 2)
+    
+    if "disk" in metrics:
+        for disk in metrics["disk"]:
+            disk["total_gb"] = round(disk["total"] / (1024**3), 2)
+            disk["used_gb"] = round(disk["used"] / (1024**3), 2)
+            disk["available_gb"] = round(disk["available"] / (1024**3), 2)
+    
+    if "network" in metrics:
+        for iface in metrics["network"].get("interfaces", []):
+            iface["rx_human"] = format_bytes(iface["rx_bytes"])
+            iface["tx_human"] = format_bytes(iface["tx_bytes"])
+    
+    return jsonify({
+        "metrics": metrics,
+        "alerts": alerts,
+        "alert_count": len(alerts),
+    })
+
+
+@app.route(f'{API_PREFIX}/machine/alerts')
+def api_machine_alerts():
+    """仅获取告警信息"""
+    monitor = get_machine_monitor()
+    metrics = monitor.collect_all()
+    alerts = monitor.check_alerts(metrics)
+    
+    return jsonify({
+        "alerts": alerts,
+        "alert_count": len(alerts),
+        "has_critical": any(a["level"] == "critical" for a in alerts),
+        "timestamp": datetime.now().isoformat(),
+    })
+
+
+@app.route(f'{API_PREFIX}/machine/cpu')
+def api_machine_cpu():
+    """仅获取 CPU 信息"""
+    monitor = get_machine_monitor()
+    return jsonify(monitor.get_cpu_info())
+
+
+@app.route(f'{API_PREFIX}/machine/memory')
+def api_machine_memory():
+    """仅获取内存信息"""
+    monitor = get_machine_monitor()
+    mem = monitor.get_memory_info()
+    mem["total_gb"] = round(mem["total"] / (1024**3), 2)
+    mem["used_gb"] = round(mem["used"] / (1024**3), 2)
+    mem["free_gb"] = round(mem["free"] / (1024**3), 2)
+    return jsonify(mem)
+
+
+@app.route(f'{API_PREFIX}/machine/disk')
+def api_machine_disk():
+    """仅获取磁盘信息"""
+    monitor = get_machine_monitor()
+    disks = monitor.get_disk_info()
+    for disk in disks:
+        disk["total_gb"] = round(disk["total"] / (1024**3), 2)
+        disk["used_gb"] = round(disk["used"] / (1024**3), 2)
+        disk["available_gb"] = round(disk["available"] / (1024**3), 2)
+    return jsonify(disks)
+
+
+@app.route(f'{API_PREFIX}/machine/network')
+def api_machine_network():
+    """仅获取网络信息"""
+    monitor = get_machine_monitor()
+    net = monitor.get_network_info()
+    for iface in net.get("interfaces", []):
+        iface["rx_human"] = format_bytes(iface["rx_bytes"])
+        iface["tx_human"] = format_bytes(iface["tx_bytes"])
+    return jsonify(net)
+
+
+@app.route(f'{API_PREFIX}/machine/processes')
+def api_machine_processes():
+    """获取进程信息"""
+    monitor = get_machine_monitor()
+    limit = request.args.get('limit', 20, type=int)
+    return jsonify(monitor.get_process_info(limit))
+
+
+@app.route(f'{API_PREFIX}/machine/summary')
+def api_machine_summary():
+    """获取机器监控摘要（用于仪表盘展示）"""
+    monitor = get_machine_monitor()
+    metrics = monitor.collect_all()
+    alerts = monitor.check_alerts(metrics)
+    
+    # 提取关键数据
+    summary = {
+        "timestamp": metrics["timestamp"],
+        "hostname": metrics["system"]["hostname"],
+        "uptime": metrics["uptime"]["human"],
+        
+        "cpu": {
+            "percent": metrics["cpu"]["percent"],
+            "count": metrics["cpu"]["count"],
+            "load_1m": metrics["cpu"]["load_average"][0],
+            "load_5m": metrics["cpu"]["load_average"][1],
+            "load_15m": metrics["cpu"]["load_average"][2],
+            "temperature": metrics["cpu"].get("temperature"),
+        },
+        
+        "memory": {
+            "percent": metrics["memory"]["percent"],
+            "used_gb": round(metrics["memory"]["used"] / (1024**3), 2),
+            "total_gb": round(metrics["memory"]["total"] / (1024**3), 2),
+            "swap_percent": metrics["memory"]["swap_percent"],
+        },
+        
+        "disk": [],
+        "network": {
+            "connections": metrics["network"]["connections"],
+            "interfaces": len(metrics["network"]["interfaces"]),
+        },
+        
+        "alerts": {
+            "count": len(alerts),
+            "critical": sum(1 for a in alerts if a["level"] == "critical"),
+            "warning": sum(1 for a in alerts if a["level"] == "warning"),
+        },
+    }
+    
+    # 磁盘摘要
+    for disk in metrics["disk"]:
+        summary["disk"].append({
+            "mount": disk["mount"],
+            "percent": disk["percent"],
+            "used_gb": round(disk["used"] / (1024**3), 2),
+            "total_gb": round(disk["total"] / (1024**3), 2),
+        })
+    
+    return jsonify(summary)
 
 # ========== 初始化 ==========
 
