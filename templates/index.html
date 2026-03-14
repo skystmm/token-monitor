@@ -173,6 +173,103 @@
                 </div>
             </div>
         </div>
+
+        <!-- 系统信息 -->
+        <div class="row mt-4">
+            <div class="col-12">
+                <div class="chart-container">
+                    <h5 class="mb-3"><i class="bi bi-hdd-stack me-2"></i>系统信息</h5>
+                    <div id="systemInfo" class="row">
+                        <div class="col-md-3 mb-3">
+                            <div class="card h-100">
+                                <div class="card-body">
+                                    <h6 class="text-muted mb-2"><i class="bi bi-pc-display me-1"></i>主机</h6>
+                                    <div id="sysHostname" class="fw-bold">-</div>
+                                    <small class="text-muted" id="sysOs">-</small>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-md-3 mb-3">
+                            <div class="card h-100">
+                                <div class="card-body">
+                                    <h6 class="text-muted mb-2"><i class="bi bi-cpu me-1"></i>CPU</h6>
+                                    <div id="sysCpuModel" class="small" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">-</div>
+                                    <small class="text-muted">核心: <span id="sysCpuCores">-</span> | 负载: <span id="sysLoad">-</span></small>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-md-3 mb-3">
+                            <div class="card h-100">
+                                <div class="card-body">
+                                    <h6 class="text-muted mb-2"><i class="bi bi-memory me-1"></i>内存</h6>
+                                    <div class="fw-bold"><span id="sysMemUsed">-</span> / <span id="sysMemTotal">-</span></div>
+                                    <div class="progress mt-1" style="height: 6px;">
+                                        <div class="progress-bar" id="sysMemBar" role="progressbar" style="width: 0%"></div>
+                                    </div>
+                                    <small class="text-muted">使用率: <span id="sysMemPercent">-</span></small>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-md-3 mb-3">
+                            <div class="card h-100">
+                                <div class="card-body">
+                                    <h6 class="text-muted mb-2"><i class="bi bi-hdd me-1"></i>磁盘</h6>
+                                    <div class="fw-bold"><span id="sysDiskUsed">-</span> / <span id="sysDiskTotal">-</span></div>
+                                    <div class="progress mt-1" style="height: 6px;">
+                                        <div class="progress-bar" id="sysDiskBar" role="progressbar" style="width: 0%"></div>
+                                    </div>
+                                    <small class="text-muted">使用率: <span id="sysDiskPercent">-</span></small>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="row mt-2">
+                        <div class="col-md-6">
+                            <div class="card">
+                                <div class="card-body py-2">
+                                    <div class="row">
+                                        <div class="col-6">
+                                            <small class="text-muted">系统启动时间</small>
+                                            <div id="sysBootTime">-</div>
+                                        </div>
+                                        <div class="col-6">
+                                            <small class="text-muted">运行时间</small>
+                                            <div id="sysUptime">-</div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-md-6">
+                            <div class="card">
+                                <div class="card-body py-2">
+                                    <div class="row">
+                                        <div class="col-6">
+                                            <small class="text-muted">内网 IP</small>
+                                            <div id="sysLocalIp">-</div>
+                                        </div>
+                                        <div class="col-6">
+                                            <small class="text-muted">公网 IP</small>
+                                            <div id="sysPublicIp">-</div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="row mt-2">
+                        <div class="col-12">
+                            <div class="card">
+                                <div class="card-body py-2">
+                                    <small class="text-muted">内核版本</small>
+                                    <div id="sysKernel">-</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
     </div>
 
     <!-- Chart.js 图表库 -->
@@ -409,6 +506,59 @@
             });
         }
 
+        async function loadSystemInfo() {
+            try {
+                const res = await authFetch('/system-info');
+                const data = await res.json();
+                
+                // 主机信息
+                document.getElementById('sysHostname').textContent = data.hostname || '-';
+                document.getElementById('sysOs').textContent = `${data.os || '-'} ${data.arch || ''}`;
+                
+                // CPU 信息
+                document.getElementById('sysCpuModel').textContent = data.cpu_model || '-';
+                document.getElementById('sysCpuModel').title = data.cpu_model || '';
+                document.getElementById('sysCpuCores').textContent = data.cpu_cores || '-';
+                document.getElementById('sysLoad').textContent = data.load_1m || '-';
+                
+                // 内存信息
+                document.getElementById('sysMemUsed').textContent = data.memory_used || '-';
+                document.getElementById('sysMemTotal').textContent = data.memory_total || '-';
+                document.getElementById('sysMemPercent').textContent = data.memory_percent || '-';
+                
+                // 内存进度条
+                const memPercent = parseFloat((data.memory_percent || '0').replace('%', ''));
+                const memBar = document.getElementById('sysMemBar');
+                memBar.style.width = memPercent + '%';
+                memBar.className = 'progress-bar ' + (memPercent > 80 ? 'bg-danger' : memPercent > 60 ? 'bg-warning' : 'bg-success');
+                
+                // 磁盘信息
+                document.getElementById('sysDiskUsed').textContent = data.disk_used || '-';
+                document.getElementById('sysDiskTotal').textContent = data.disk_total || '-';
+                document.getElementById('sysDiskPercent').textContent = data.disk_percent || '-';
+                
+                // 磁盘进度条
+                const diskPercent = parseFloat((data.disk_percent || '0').replace('%', ''));
+                const diskBar = document.getElementById('sysDiskBar');
+                diskBar.style.width = diskPercent + '%';
+                diskBar.className = 'progress-bar ' + (diskPercent > 80 ? 'bg-danger' : diskPercent > 60 ? 'bg-warning' : 'bg-success');
+                
+                // 启动时间和运行时间
+                document.getElementById('sysBootTime').textContent = data.boot_time || '-';
+                document.getElementById('sysUptime').textContent = data.uptime || '-';
+                
+                // IP 地址
+                document.getElementById('sysLocalIp').textContent = (data.ip_addresses || []).join(', ') || '-';
+                document.getElementById('sysPublicIp').textContent = data.public_ip || '-';
+                
+                // 内核版本
+                document.getElementById('sysKernel').textContent = data.kernel || '-';
+                
+            } catch (e) {
+                console.error('loadSystemInfo error:', e);
+            }
+        }
+
         async function loadAll() {
             await waitForChart();
             await Promise.all([
@@ -418,7 +568,8 @@
                 loadAgents(),
                 loadRecent(),
                 loadEmbeddingStats(),
-                loadEmbeddingByModel()
+                loadEmbeddingByModel(),
+                loadSystemInfo()
             ]);
         }
 

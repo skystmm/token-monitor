@@ -565,6 +565,222 @@ def api_embedding_recent():
     
     return jsonify([dict(r) for r in rows])
 
+# ========== 系统基本信息监控 ==========
+
+import platform
+import subprocess
+import re
+
+def get_system_info():
+    """获取系统基本信息"""
+    info = {}
+    
+    try:
+        # 基本信息
+        info['hostname'] = platform.node()
+        info['os'] = platform.system()
+        info['os_version'] = platform.version()
+        info['kernel'] = platform.release()
+        info['arch'] = platform.machine()
+        
+        # 系统启动时间
+        try:
+            with open('/proc/stat', 'r') as f:
+                for line in f:
+                    if line.startswith('btime'):
+                        btime = int(line.split()[1])
+                        info['boot_time'] = datetime.fromtimestamp(btime).strftime('%Y-%m-%d %H:%M:%S')
+                        break
+        except:
+            pass
+        
+        # 运行时间
+        try:
+            with open('/proc/uptime', 'r') as f:
+                uptime_seconds = float(f.read().split()[0])
+                days = int(uptime_seconds // 86400)
+                hours = int((uptime_seconds % 86400) // 3600)
+                minutes = int((uptime_seconds % 3600) // 60)
+                info['uptime'] = f"{days} 天 {hours} 小时 {minutes} 分钟"
+                info['uptime_seconds'] = int(uptime_seconds)
+        except:
+            pass
+        
+        # CPU 信息
+        try:
+            with open('/proc/cpuinfo', 'r') as f:
+                cpuinfo = f.read()
+            
+            # CPU 型号
+            model_match = re.search(r'model name\s*:\s*(.+)', cpuinfo)
+            if model_match:
+                info['cpu_model'] = model_match.group(1).strip()
+            
+            # CPU 核心数
+            cores = cpuinfo.count('processor')
+            info['cpu_cores'] = cores
+            
+            # CPU 频率
+            freq_match = re.search(r'cpu MHz\s*:\s*(.+)', cpuinfo)
+            if freq_match:
+                info['cpu_freq'] = f"{float(freq_match.group(1)):.0f} MHz"
+        except:
+            pass
+        
+        # 内存信息
+        try:
+            with open('/proc/meminfo', 'r') as f:
+                meminfo = f.read()
+            
+            def parse_mem(key):
+                match = re.search(rf'{key}:\s+(\d+)', meminfo)
+                return int(match.group(1)) if match else 0
+            
+            mem_total = parse_mem('MemTotal')
+            mem_free = parse_mem('MemFree')
+            mem_available = parse_mem('MemAvailable')
+            mem_used = mem_total - mem_available
+            
+            info['memory_total'] = f"{mem_total / 1024 / 1024:.1f} GB"
+            info['memory_used'] = f"{mem_used / 1024 / 1024:.1f} GB"
+            info['memory_percent'] = f"{mem_used / mem_total * 100:.1f}%"
+            info['memory_total_mb'] = int(mem_total / 1024)
+        except:
+            pass
+        
+        # 磁盘信息
+        try:
+            result = subprocess.run(['df', '-h', '/'], capture_output=True, text=True)
+            lines = result.stdout.strip().split('\n')
+            if len(lines) >= 2:
+                parts = lines[1].split()
+                info['disk_total'] = parts[1]
+                info['disk_used'] = parts[2]
+                info['disk_percent'] = parts[4]
+        except:
+            pass
+        
+        # 网络信息
+        try:
+            result = subprocess.run(['ip', 'addr'], capture_output=True, text=True)
+            ips = []
+            for line in result.stdout.split('\n'):
+                if 'inet ' in line and not '127.0.0.1' in line:
+                    match = re.search(r'inet (\d+\.\d+\.\d+\.\d+)', line)
+                    if match:
+                        ips.append(match.group(1))
+            info['ip_addresses'] = ips
+            
+            # 公网 IP
+            try:
+                result = subprocess.run(['curl', '-s', '--max-time', '3', 'ifconfig.me'], 
+                                      capture_output=True, text=True)
+                if result.returncode == 0 and result.stdout.strip():
+                    info['public_ip'] = result.stdout.strip()
+            except:
+                pass
+        except:
+            pass
+        
+        # 系统负载
+        try:
+            with open('/proc/loadavg', 'r') as f:
+                load = f.read().split()
+                info['load_1m'] = load[0]
+                info['load_5m'] = load[1]
+                info['load_15m'] = load[2]
+        except:
+            pass
+        
+    except Exception as e:
+        info['error'] = str(e)
+    
+    return info
+
+@app.route(f'{API_PREFIX}/system-info')
+def api_system_info():
+    """系统基本信息"""
+    return jsonify(get_system_info())
+
+@app.route(f'{API_PREFIX}/system-health')
+def api_system_health():
+    """系统健康状态"""
+    info = get_system_info()
+    
+    health = {
+        'status': 'healthy',
+        'checks': []
+    }
+    
+    # CPU 负载检查
+    if 'load_1m' in info and 'cpu_cores' in info:
+        load = float(info['load_1m'])
+        cores = info['cpu_cores']
+        if load > cores * 2:
+            health['checks'].append({
+                'name': 'CPU 负载',
+                'status': 'warning',
+                'message': f"负载 {load} 超过核心数 {cores} 的 2 倍"
+            })
+        else:
+            health['checks'].append({
+                'name': 'CPU 负载',
+                'status': 'ok',
+                'message': f"负载 {load}，核心数 {cores}"
+            })
+    
+    # 内存检查
+    if 'memory_percent' in info:
+        percent = float(info['memory_percent'].replace('%', ''))
+        if percent > 90:
+            health['checks'].append({
+                'name': '内存使用',
+                'status': 'critical',
+                'message': f"内存使用率 {info['memory_percent']}，已超过 90%"
+            })
+            health['status'] = 'critical'
+        elif percent > 80:
+            health['checks'].append({
+                'name': '内存使用',
+                'status': 'warning',
+                'message': f"内存使用率 {info['memory_percent']}，已超过 80%"
+            })
+            if health['status'] == 'healthy':
+                health['status'] = 'warning'
+        else:
+            health['checks'].append({
+                'name': '内存使用',
+                'status': 'ok',
+                'message': f"内存使用率 {info['memory_percent']}"
+            })
+    
+    # 磁盘检查
+    if 'disk_percent' in info:
+        percent = int(info['disk_percent'].replace('%', ''))
+        if percent > 90:
+            health['checks'].append({
+                'name': '磁盘使用',
+                'status': 'critical',
+                'message': f"磁盘使用率 {info['disk_percent']}，已超过 90%"
+            })
+            health['status'] = 'critical'
+        elif percent > 80:
+            health['checks'].append({
+                'name': '磁盘使用',
+                'status': 'warning',
+                'message': f"磁盘使用率 {info['disk_percent']}，已超过 80%"
+            })
+            if health['status'] == 'healthy':
+                health['status'] = 'warning'
+        else:
+            health['checks'].append({
+                'name': '磁盘使用',
+                'status': 'ok',
+                'message': f"磁盘使用率 {info['disk_percent']}"
+            })
+    
+    return jsonify(health)
+
 # ========== OTLP Receiver (集成自 token-otel-collector) ==========
 
 import gzip
