@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OpenClaw Token Monitor</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css" rel="stylesheet">
+    <style>
+        :root {
+            --primary-color: #6366f1;
+            --bg-color: #f8fafc;
+        }
+        body {
+            background: var(--bg-color);
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        }
+        .navbar {
+            background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+        }
+        .stats-card {
+            background: white;
+            border-radius: 12px;
+            padding: 20px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+        }
+        .stats-card:hover {
+            box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+        }
+        .stats-value {
+            font-size: 1.8rem;
+            font-weight: 700;
+            color: var(--primary-color);
+        }
+        .chart-container {
+            background: white;
+            border-radius: 12px;
+            padding: 20px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+        }
+        .token-bar {
+            height: 8px;
+            border-radius: 4px;
+            background: #e2e8f0;
+            overflow: hidden;
+        }
+        .token-bar-fill {
+            height: 100%;
+            background: linear-gradient(90deg, #6366f1, #8b5cf6);
+        }
+        .model-badge {
+            background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+            color: white;
+            padding: 4px 12px;
+            border-radius: 20px;
+            font-size: 0.85rem;
+        }
+    </style>
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark mb-4">
+        <div class="container-fluid">
+            <a class="navbar-brand" href="#">
+                <i class="bi bi-graph-up me-2"></i>Token Monitor
+            </a>
+            <div class="d-flex">
+                <button class="btn btn-outline-light btn-sm me-2" onclick="syncData()">
+                    <i class="bi bi-arrow-repeat me-1"></i>同步
+                </button>
+                <span class="text-white" id="lastSync"></span>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container-fluid">
+        <!-- 统计卡片 -->
+        <div class="row mb-4">
+            <div class="col-md-3">
+                <div class="stats-card">
+                    <div class="text-muted mb-1">总请求数</div>
+                    <div class="stats-value" id="totalRequests">-</div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="stats-card">
+                    <div class="text-muted mb-1">总 Token 数</div>
+                    <div class="stats-value" id="totalTokens">-</div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="stats-card">
+                    <div class="text-muted mb-1">今日请求</div>
+                    <div class="stats-value" id="todayRequests">-</div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="stats-card">
+                    <div class="text-muted mb-1">本周请求</div>
+                    <div class="stats-value" id="weekRequests">-</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 图表 -->
+        <div class="row mb-4">
+            <div class="col-md-8">
+                <div class="chart-container">
+                    <h5 class="mb-3"><i class="bi bi-bar-chart me-2"></i>每日 Token 使用量</h5>
+                    <canvas id="dailyChart" height="100"></canvas>
+                </div>
+            </div>
+            <div class="col-md-4">
+                <div class="chart-container">
+                    <h5 class="mb-3"><i class="bi bi-pie-chart me-2"></i>模型分布</h5>
+                    <canvas id="modelChart"></canvas>
+                </div>
+            </div>
+        </div>
+
+        <div class="row">
+            <!-- 模型统计 -->
+            <div class="col-md-6">
+                <div class="chart-container">
+                    <h5 class="mb-3"><i class="bi bi-cpu me-2"></i>模型使用详情</h5>
+                    <div id="modelList"></div>
+                </div>
+            </div>
+            
+            <!-- Agent 统计 -->
+            <div class="col-md-6">
+                <div class="chart-container">
+                    <h5 class="mb-3"><i class="bi bi-robot me-2"></i>Agent 使用统计</h5>
+                    <div id="agentList"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 最近记录 -->
+        <div class="row mt-4">
+            <div class="col-md-6">
+                <div class="chart-container">
+                    <h5 class="mb-3"><i class="bi bi-clock-history me-2"></i>最近请求记录</h5>
+                    <div class="table-responsive">
+                        <table class="table table-hover table-sm">
+                            <thead>
+                                <tr>
+                                    <th>时间</th>
+                                    <th>模型</th>
+                                    <th>Tokens</th>
+                                </tr>
+                            </thead>
+                            <tbody id="recentList"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Embedding 监控 -->
+            <div class="col-md-6">
+                <div class="chart-container">
+                    <h5 class="mb-3"><i class="bi bi-diagram-3 me-2"></i>Embedding 使用</h5>
+                    <div class="row mb-3">
+                        <div class="col-6">
+                            <div class="text-muted">总 Embeddings</div>
+                            <div class="stats-value" id="totalEmbeddings">-</div>
+                        </div>
+                        <div class="col-6">
+                            <div class="text-muted">估算 Tokens</div>
+                            <div class="stats-value" id="embeddingTokens">-</div>
+                        </div>
+                    </div>
+                    <div id="embeddingByModel"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Chart.js 图表库 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+    <script>
+        const API_BASE = '/api/token-monitor';
+        const urlParams = new URLSearchParams(window.location.search);
+        const TOKEN = urlParams.get('token') || localStorage.getItem('token_monitor_token') || '';
+        if (TOKEN) localStorage.setItem('token_monitor_token', TOKEN);
+
+        async function authFetch(path) {
+            const url = API_BASE + path;
+            const sep = url.includes('?') ? '&' : '?';
+            return fetch(url + sep + 'token=' + TOKEN);
+        }
+
+        function formatNumber(n) {
+            if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+            if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+            return n;
+        }
+
+        async function loadStats() {
+            const res = await authFetch('/stats');
+            const data = await res.json();
+            
+            document.getElementById('totalRequests').textContent = formatNumber(data.total_requests);
+            document.getElementById('totalTokens').textContent = formatNumber(data.total_tokens);
+            document.getElementById('todayRequests').textContent = formatNumber(data.today_requests);
+            document.getElementById('weekRequests').textContent = formatNumber(data.week_requests);
+        }
+
+        let dailyChart, modelChart;
+
+        async function loadDailyChart() {
+            try {
+                const res = await authFetch('/daily?days=30');
+                const data = await res.json();
+                
+                const ctx = document.getElementById('dailyChart').getContext('2d');
+                
+                if (dailyChart) dailyChart.destroy();
+                
+                if (!data || data.length === 0) {
+                    document.getElementById('dailyChart').parentElement.innerHTML = '<p class="text-muted text-center py-4">暂无数据</p>';
+                    return;
+                }
+                
+                dailyChart = new Chart(ctx, {
+                    type: 'bar',
+                    data: {
+                        labels: data.map(d => d.date).reverse(),
+                        datasets: [{
+                            label: 'Total Tokens',
+                            data: data.map(d => d.total_tokens || 0).reverse(),
+                            backgroundColor: 'rgba(99, 102, 241, 0.8)',
+                            borderRadius: 4
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        plugins: { legend: { display: false } },
+                        scales: {
+                            y: { beginAtZero: true }
+                        }
+                    }
+                });
+            } catch (e) {
+                console.error('loadDailyChart error:', e);
+            }
+        }
+
+        async function loadModelChart() {
+            try {
+                const res = await authFetch('/by-model');
+                const data = await res.json();
+                
+                const ctx = document.getElementById('modelChart').getContext('2d');
+                
+                if (modelChart) modelChart.destroy();
+                
+                if (!data || data.length === 0) {
+                    document.getElementById('modelList').innerHTML = '<p class="text-muted text-center py-4">暂无数据</p>';
+                    return;
+                }
+                
+                const colors = ['#6366f1', '#8b5cf6', '#ec4899', '#f43f5e', '#f97316', '#eab308'];
+                
+                modelChart = new Chart(ctx, {
+                    type: 'doughnut',
+                    data: {
+                        labels: data.map(d => d.model),
+                        datasets: [{
+                            data: data.map(d => d.total_tokens || 0),
+                            backgroundColor: colors.slice(0, data.length)
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        plugins: {
+                            legend: { position: 'bottom' }
+                        }
+                    }
+                });
+                
+                // 列表
+                const listHtml = data.map((d, i) => `
+                    <div class="d-flex justify-content-between align-items-center mb-2 p-2 bg-light rounded">
+                        <div>
+                            <span class="model-badge">${d.model}</span>
+                            <small class="text-muted ms-2">${d.provider || ''}</small>
+                        </div>
+                        <div>
+                            <strong>${formatNumber(d.total_tokens || 0)}</strong>
+                            <small class="text-muted">tokens</small>
+                        </div>
+                    </div>
+                `).join('');
+                document.getElementById('modelList').innerHTML = listHtml;
+            } catch (e) {
+                console.error('loadModelChart error:', e);
+            }
+        }
+
+        async function loadAgents() {
+            try {
+                const res = await authFetch('/by-agent');
+                const data = await res.json();
+                
+                if (!data || data.length === 0) {
+                    document.getElementById('agentList').innerHTML = '<p class="text-muted text-center py-4">暂无数据</p>';
+                    return;
+                }
+                
+                const html = data.map(d => `
+                    <div class="d-flex justify-content-between align-items-center mb-2 p-2 bg-light rounded">
+                        <div>
+                            <strong>${d.agent}</strong>
+                            <small class="text-muted ms-2">${d.requests || 0} requests</small>
+                        </div>
+                        <div>
+                            <strong>${formatNumber(d.total_tokens || 0)}</strong>
+                            <small class="text-muted">tokens</small>
+                        </div>
+                    </div>
+                `).join('');
+                document.getElementById('agentList').innerHTML = html;
+            } catch (e) {
+                console.error('loadAgents error:', e);
+            }
+        }
+
+        async function loadRecent() {
+            try {
+                const res = await authFetch('/recent?limit=10');
+                const data = await res.json();
+                
+                if (!data || data.length === 0) {
+                    document.getElementById('recentList').innerHTML = '<tr><td colspan="3" class="text-center text-muted py-2">暂无数据</td></tr>';
+                    return;
+                }
+                
+                const html = data.map(d => `
+                    <tr>
+                        <td><small>${d.timestamp ? new Date(d.timestamp).toLocaleString('zh-CN') : '-'}</small></td>
+                        <td><small>${d.model || '-'}</small></td>
+                        <td><small>${formatNumber(d.total_tokens || 0)}</small></td>
+                    </tr>
+                `).join('');
+                document.getElementById('recentList').innerHTML = html;
+            } catch (e) {
+                console.error('loadRecent error:', e);
+            }
+        }
+
+        async function loadEmbeddingStats() {
+            try {
+                const res = await authFetch('/embedding-stats');
+                const data = await res.json();
+                document.getElementById('totalEmbeddings').textContent = formatNumber(data.total_embeddings);
+                document.getElementById('embeddingTokens').textContent = formatNumber(data.total_estimated_tokens);
+            } catch (e) {
+                console.error('loadEmbeddingStats error:', e);
+            }
+        }
+
+        async function loadEmbeddingByModel() {
+            try {
+                const res = await authFetch('/embedding-by-model');
+                const data = await res.json();
+                
+                if (!data || data.length === 0) {
+                    document.getElementById('embeddingByModel').innerHTML = '<p class="text-muted text-center py-2">暂无数据</p>';
+                    return;
+                }
+                
+                const html = data.slice(0, 5).map(d => `
+                    <div class="d-flex justify-content-between align-items-center mb-1 p-2 bg-light rounded">
+                        <small>${d.model || '-'}</small>
+                        <small><strong>${formatNumber(d.count || 0)}</strong> 次</small>
+                    </div>
+                `).join('');
+                document.getElementById('embeddingByModel').innerHTML = html;
+            } catch (e) {
+                console.error('loadEmbeddingByModel error:', e);
+            }
+        }
+
+        async function syncData() {
+            const res = await authFetch('/sync', { method: 'POST' });
+            const data = await res.json();
+            document.getElementById('lastSync').textContent = `已同步 ${data.new_transcripts + data.new_embeddings} 条记录`;
+            loadAll();
+        }
+
+        function waitForChart() {
+            return new Promise((resolve) => {
+                if (typeof Chart !== 'undefined') {
+                    resolve();
+                } else {
+                    const checkInterval = setInterval(() => {
+                        if (typeof Chart !== 'undefined') {
+                            clearInterval(checkInterval);
+                            resolve();
+                        }
+                    }, 100);
+                    // 超时 5 秒后放弃
+                    setTimeout(() => {
+                        clearInterval(checkInterval);
+                        console.error('Chart.js 加载超时');
+                        resolve();
+                    }, 5000);
+                }
+            });
+        }
+
+        async function loadAll() {
+            await waitForChart();
+            await Promise.all([
+                loadStats(),
+                loadDailyChart(),
+                loadModelChart(),
+                loadAgents(),
+                loadRecent(),
+                loadEmbeddingStats(),
+                loadEmbeddingByModel()
+            ]);
+        }
+
+        loadAll();
+    </script>
+</body>
+</html>
